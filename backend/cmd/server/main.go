@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"seats/internal/httpapi"
+	"seats/internal/mailer"
 	"seats/internal/migrations"
 	"seats/internal/seed"
 	"seats/internal/service"
@@ -52,9 +53,19 @@ func run(logger *slog.Logger) error {
 		}
 	}
 
+	var svcOpts []service.Option
+	if smtpAddr := os.Getenv("SMTP_ADDR"); smtpAddr != "" {
+		m, err := mailer.NewSMTP(smtpAddr, os.Getenv("SMTP_FROM"))
+		if err != nil {
+			return err
+		}
+		svcOpts = append(svcOpts, service.WithMailer(m, publicURL, logger))
+		logger.Info("smtp mailer enabled", "addr", smtpAddr)
+	}
+
 	srv := &http.Server{
 		Addr:              ":" + port,
-		Handler:           httpapi.NewHandler(service.New(pool), pool, logger, os.Getenv("STATIC_DIR")),
+		Handler:           httpapi.NewHandler(service.New(pool, svcOpts...), pool, logger, os.Getenv("STATIC_DIR")),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      15 * time.Second,

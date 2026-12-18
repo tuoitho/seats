@@ -15,6 +15,12 @@ services:
       timeout: 3s
       retries: 30
 
+  mailpit:
+    image: axllent/mailpit:latest
+    ports:
+      - "8025:8025" # Web inbox UI
+      - "1025:1025" # SMTP server
+
   app:
     build: .
     environment:
@@ -23,11 +29,15 @@ services:
       PUBLIC_URL: http://localhost:8080
       STATIC_DIR: /app/static
       SEED_DEMO_DATA: "true"
+      SMTP_ADDR: mailpit:1025
+      SMTP_FROM: Seats <no-reply@seats.local>
     ports:
       - "8080:8080"
     depends_on:
       db:
         condition: service_healthy
+      mailpit:
+        condition: service_started
 
   # Backend integration tests against the same Postgres (isolated schemas):
   #   docker compose --profile test run --rm test

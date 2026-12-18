@@ -7,6 +7,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -15,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"seats/internal/db"
+	"seats/internal/mailer"
 )
 
 const (
@@ -23,14 +26,40 @@ const (
 	StatusCancelled  = "cancelled"
 )
 
-type Service struct {
-	pool *pgxpool.Pool
-	q    *db.Queries
-	now  func() time.Time
+// Mailer dispatches post-commit attendee notifications.
+type Mailer interface {
+	SendRegistration(ctx context.Context, msg mailer.RegistrationEmail) error
+	SendPromotion(ctx context.Context, msg mailer.PromotionEmail) error
+	SendCancellation(ctx context.Context, msg mailer.CancellationEmail) error
 }
 
-func New(pool *pgxpool.Pool) *Service {
-	return &Service{pool: pool, q: db.New(pool), now: time.Now}
+// Option configures optional Service dependencies.
+type Option func(*Service)
+
+// WithMailer enables transactional email notifications after bookings commit.
+func WithMailer(m Mailer, publicURL string, logger *slog.Logger) Option {
+	return func(s *Service) {
+		s.mailer = m
+		s.publicURL = strings.TrimRight(publicURL, "/")
+		s.logger = logger
+	}
+}
+
+type Service struct {
+	pool      *pgxpool.Pool
+	q         *db.Queries
+	now       func() time.Time
+	mailer    Mailer
+	publicURL string
+	logger    *slog.Logger
+}
+
+func New(pool *pgxpool.Pool, opts ...Option) *Service {
+	s := &Service{pool: pool, q: db.New(pool), now: time.Now}
+	for _, opt := range opts {
+		opt(s)
+	}
+	return s
 }
 
 type EventSummary struct {
@@ -181,11 +210,15 @@ func (s *Service) Register(ctx context.Context, eventID uuid.UUID, name, email s
 		return RegistrationResult{}, fmt.Errorf("generate cancel token: %w", err)
 	}
 
-	var res RegistrationResult
+	var (
+		res   RegistrationResult
+		event db.Event
+	)
 	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		q := s.q.WithTx(tx)
 
-		event, err := q.LockEvent(ctx, eventID)
+		var err error
+		event, err = q.LockEvent(ctx, eventID)
 		if err != nil {
 			return mapNoRows(err)
 		}
@@ -233,6 +266,20 @@ func (s *Service) Register(ctx context.Context, eventID uuid.UUID, name, email s
 	if err != nil {
 		return RegistrationResult{}, err
 	}
+	if s.mailer != nil {
+		if err := s.mailer.SendRegistration(ctx, mailer.RegistrationEmail{
+			To:               res.Email,
+			Name:             res.Name,
+			EventTitle:       event.Title,
+			StartsAt:         event.StartsAt,
+			EventURL:         fmt.Sprintf("%s/events/%s", s.publicURL, event.ID),
+			CancelURL:        fmt.Sprintf("%s/cancel/%s", s.publicURL, rawToken),
+			Status:           res.Status,
+			WaitlistPosition: res.WaitlistPosition,
+		}); err != nil && s.logger != nil {
+			s.logger.Warn("failed to send registration email", "event_id", event.ID, "err", err)
+		}
+	}
 	return res, nil
 }
 
@@ -266,7 +313,12 @@ func (s *Service) PreviewCancellation(ctx context.Context, rawToken string) (Can
 // transaction.
 func (s *Service) Cancel(ctx context.Context, rawToken string) (CancelResult, error) {
 	tokenHash := HashToken(rawToken)
-	var res CancelResult
+	var (
+		res       CancelResult
+		event     db.Event
+		cancelled db.Registration
+		promoted  *db.PromoteNextWaitlistedRow
+	)
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		q := s.q.WithTx(tx)
 
@@ -275,7 +327,7 @@ func (s *Service) Cancel(ctx context.Context, rawToken string) (CancelResult, er
 			return mapNoRows(err)
 		}
 		// Lock order: event row first, then the registration (same as Register).
-		event, err := q.LockEvent(ctx, found.EventID)
+		event, err = q.LockEvent(ctx, found.EventID)
 		if err != nil {
 			return mapNoRows(err)
 		}
@@ -290,22 +342,49 @@ func (s *Service) Cancel(ctx context.Context, rawToken string) (CancelResult, er
 		if err := q.MarkCancelled(ctx, reg.ID); err != nil {
 			return err
 		}
+		cancelled = reg
 
 		res = CancelResult{EventID: event.ID, PreviousStatus: reg.Status, Status: StatusCancelled}
 		if reg.Status != StatusConfirmed {
 			return nil
 		}
-		if _, err := q.PromoteNextWaitlisted(ctx, event.ID); err != nil {
+		row, err := q.PromoteNextWaitlisted(ctx, event.ID)
+		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return nil // waitlist empty; the seat simply becomes free
 			}
 			return err
 		}
+		promoted = &row
 		res.Promoted = true
 		return nil
 	})
 	if err != nil {
 		return CancelResult{}, err
+	}
+	if s.mailer != nil {
+		eventURL := fmt.Sprintf("%s/events/%s", s.publicURL, event.ID)
+		if err := s.mailer.SendCancellation(ctx, mailer.CancellationEmail{
+			To:             cancelled.Email,
+			Name:           cancelled.Name,
+			EventTitle:     event.Title,
+			StartsAt:       event.StartsAt,
+			EventURL:       eventURL,
+			PreviousStatus: res.PreviousStatus,
+		}); err != nil && s.logger != nil {
+			s.logger.Warn("failed to send cancellation email", "event_id", event.ID, "err", err)
+		}
+		if promoted != nil {
+			if err := s.mailer.SendPromotion(ctx, mailer.PromotionEmail{
+				To:         promoted.Email,
+				Name:       promoted.Name,
+				EventTitle: event.Title,
+				StartsAt:   event.StartsAt,
+				EventURL:   eventURL,
+			}); err != nil && s.logger != nil {
+				s.logger.Warn("failed to send promotion email", "event_id", event.ID, "err", err)
+			}
+		}
 	}
 	return res, nil
 }

@@ -166,15 +166,21 @@ WHERE id = (
     ORDER BY w.id ASC
     LIMIT 1
 )
-RETURNING id
+RETURNING id, name, email
 `
 
+type PromoteNextWaitlistedRow struct {
+	ID    int64
+	Name  string
+	Email string
+}
+
 // Caller must hold the event row lock, which already serializes this.
-func (q *Queries) PromoteNextWaitlisted(ctx context.Context, eventID uuid.UUID) (int64, error) {
+func (q *Queries) PromoteNextWaitlisted(ctx context.Context, eventID uuid.UUID) (PromoteNextWaitlistedRow, error) {
 	row := q.db.QueryRow(ctx, promoteNextWaitlisted, eventID)
-	var id int64
-	err := row.Scan(&id)
-	return id, err
+	var i PromoteNextWaitlistedRow
+	err := row.Scan(&i.ID, &i.Name, &i.Email)
+	return i, err
 }
 
 const waitlistPosition = `-- name: WaitlistPosition :one

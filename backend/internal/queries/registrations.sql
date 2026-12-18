@@ -41,4 +41,4 @@ WHERE id = (
     ORDER BY w.id ASC
     LIMIT 1
 )
-RETURNING id;
+RETURNING id, name, email;

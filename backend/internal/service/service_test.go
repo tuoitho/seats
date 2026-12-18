@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"seats/internal/mailer"
 	"seats/internal/testdb"
 )
 
@@ -368,4 +369,67 @@ func TestUnknownEventAndToken_ReturnNotFound(t *testing.T) {
 	if _, err := s.PreviewCancellation(ctx, "does-not-exist"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("preview unknown token err = %v", err)
 	}
+}
+
+type fakeMailer struct {
+	registrations []mailer.RegistrationEmail
+	promotions    []mailer.PromotionEmail
+	cancellations []mailer.CancellationEmail
+	failNext      error
+}
+
+func (f *fakeMailer) SendRegistration(_ context.Context, m mailer.RegistrationEmail) error {
+	if f.failNext != nil {
+		err := f.failNext
+		f.failNext = nil
+		return err
+	}
+	f.registrations = append(f.registrations, m)
+	return nil
+}
+
+func (f *fakeMailer) SendPromotion(_ context.Context, m mailer.PromotionEmail) error {
+	f.promotions = append(f.promotions, m)
+	return nil
+}
+
+func (f *fakeMailer) SendCancellation(_ context.Context, m mailer.CancellationEmail) error {
+	f.cancellations = append(f.cancellations, m)
+	return nil
+}
+
+func TestMailer_DispatchesSignupCancelAndPromotionEmails(t *testing.T) {
+	fm := &fakeMailer{}
+	s := New(testdb.New(t, "test_service"), WithMailer(fm, "http://localhost:8080", nil))
+	ev := createEvent(t, s, 1)
+
+	a := register(t, s, ev, "ada")
+	b := register(t, s, ev, "alan")
+
+	if len(fm.registrations) != 2 {
+		t.Fatalf("sent %d registration emails, want 2", len(fm.registrations))
+	}
+	if fm.registrations[0].To != "ada@example.com" || fm.registrations[0].CancelURL != "http://localhost:8080/cancel/"+a.CancelToken {
+		t.Fatalf("unexpected first registration email: %+v", fm.registrations[0])
+	}
+	if fm.registrations[1].To != "alan@example.com" || fm.registrations[1].WaitlistPosition == nil || *fm.registrations[1].WaitlistPosition != 1 {
+		t.Fatalf("unexpected waitlist registration email: %+v", fm.registrations[1])
+	}
+
+	if _, err := s.Cancel(context.Background(), a.CancelToken); err != nil {
+		t.Fatalf("cancel: %v", err)
+	}
+	if len(fm.cancellations) != 1 || fm.cancellations[0].To != "ada@example.com" {
+		t.Fatalf("unexpected cancellation emails: %+v", fm.cancellations)
+	}
+	if len(fm.promotions) != 1 || fm.promotions[0].To != "alan@example.com" {
+		t.Fatalf("unexpected promotion emails: %+v", fm.promotions)
+	}
+
+	// SMTP errors must not roll back or fail a committed signup.
+	fm.failNext = errors.New("smtp down")
+	if _, err := s.Register(context.Background(), ev, "grace", "grace@example.com"); err != nil {
+		t.Fatalf("signup failed when mailer errored: %v", err)
+	}
+	_ = b
 }
