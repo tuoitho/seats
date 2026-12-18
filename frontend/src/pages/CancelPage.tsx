@@ -3,6 +3,7 @@ import { Link, useParams } from "react-router-dom";
 import { api, CancellationPreview, CancelResult } from "../api/client";
 import { Alert } from "../errors";
 import { formatDateTime } from "../format";
+import { ArrowLeftIcon, CheckCircleIcon, HourglassIcon, TicketIcon } from "../icons";
 
 export function CancelPage() {
   const { token = "" } = useParams();
@@ -29,69 +30,145 @@ export function CancelPage() {
 
   if (!preview) {
     return (
-      <section className="card narrow">
-        <h1>Cancel registration</h1>
-        {error ? (
-          <>
-            <Alert error={error} />
-            <p className="muted">This cancellation link is invalid.</p>
-          </>
-        ) : (
-          <p className="muted">Loading…</p>
-        )}
-        <Link to="/">← All events</Link>
-      </section>
+      <div className="narrow-wrap">
+        <Link to="/" className="back-link">
+          <ArrowLeftIcon size={16} /> All events
+        </Link>
+        <section className="card cancel-stub">
+          <h1>Cancel registration</h1>
+          {error ? (
+            <>
+              <Alert error={error} />
+              <p className="muted small">This cancellation link is invalid or does not exist.</p>
+            </>
+          ) : (
+            <p className="muted">Looking up your registration…</p>
+          )}
+        </section>
+      </div>
     );
   }
 
-  const eventLink = <Link to={`/events/${preview.event_id}`}>Back to {preview.event_title}</Link>;
+  const eventBackLink = (
+    <Link to={`/events/${preview.event_id}`} className="btn btn-secondary btn-block">
+      <ArrowLeftIcon size={16} /> Back to {preview.event_title}
+    </Link>
+  );
 
   if (result) {
     return (
-      <section className="card narrow">
-        <h1>Your spot has been cancelled</h1>
-        <p>
-          {result.previous_status === "confirmed"
-            ? result.promoted
-              ? "Your seat went to the first person on the waitlist."
-              : "Your seat is now available for someone else."
-            : "You have been removed from the waitlist."}
-        </p>
-        {eventLink}
-      </section>
+      <div className="narrow-wrap">
+        <section className="card cancel-stub">
+          <div className="ticket-result-top">
+            <div className="result-icon is-neutral">
+              <CheckCircleIcon size={24} />
+            </div>
+            <div>
+              <span className="eyebrow">REGISTRATION CANCELLED</span>
+              <h1>Your spot has been released</h1>
+            </div>
+          </div>
+
+          <p className="muted">
+            {result.previous_status === "confirmed"
+              ? result.promoted
+                ? "Your confirmed seat was immediately transferred to the first person on the waitlist."
+                : "Your seat is now open for another attendee."
+              : "You have been removed from the waitlist queue."}
+          </p>
+
+          <div className="perforation" aria-hidden="true" />
+          {eventBackLink}
+        </section>
+      </div>
     );
   }
 
+  const statusLabel =
+    preview.status === "waitlisted"
+      ? `Waitlisted · Position #${preview.waitlist_position}`
+      : preview.status === "confirmed"
+        ? "Confirmed seat"
+        : "Cancelled";
+
   return (
-    <section className="card narrow">
-      <h1>Cancel registration</h1>
-      <dl className="details">
-        <dt>Event</dt>
-        <dd>{preview.event_title}</dd>
-        <dt>When</dt>
-        <dd>{formatDateTime(preview.starts_at)}</dd>
-        <dt>Name</dt>
-        <dd>{preview.name}</dd>
-        <dt>Status</dt>
-        <dd>
-          {preview.status === "waitlisted"
-            ? `Waitlisted (position #${preview.waitlist_position})`
-            : preview.status === "confirmed"
-              ? "Confirmed"
-              : "Cancelled"}
-        </dd>
-      </dl>
-      {preview.status === "cancelled" ? (
-        <p className="notice">This registration is already cancelled.</p>
-      ) : (
-        <>
-          <Alert error={error} />
-          <button type="button" className="danger" onClick={confirm} disabled={submitting}>
-            {submitting ? "Cancelling…" : "Confirm cancellation"}
-          </button>
-        </>
-      )}
-      <p>{eventLink}</p>
-    </section>
+    <div className="narrow-wrap">
+      <Link to={`/events/${preview.event_id}`} className="back-link">
+        <ArrowLeftIcon size={16} /> Back to event
+      </Link>
+
+      <section className="card cancel-stub">
+        <div className="card-header">
+          <span className="card-icon">
+            <TicketIcon size={18} />
+          </span>
+          <div>
+            <span className="eyebrow">CANCELLATION PASS</span>
+            <h1>Cancel registration</h1>
+          </div>
+        </div>
+
+        <dl className="details-grid">
+          <div>
+            <dt>Event</dt>
+            <dd className="dd-strong">{preview.event_title}</dd>
+          </div>
+          <div>
+            <dt>Date &amp; time</dt>
+            <dd>{formatDateTime(preview.starts_at)}</dd>
+          </div>
+          <div>
+            <dt>Attendee</dt>
+            <dd>{preview.name}</dd>
+          </div>
+          <div>
+            <dt>Current status</dt>
+            <dd>
+              <span
+                className={`badge ${
+                  preview.status === "confirmed"
+                    ? "badge-ok"
+                    : preview.status === "waitlisted"
+                      ? "badge-full"
+                      : "badge-muted"
+                }`}
+              >
+                <span className="status-dot" />
+                {statusLabel}
+              </span>
+            </dd>
+          </div>
+        </dl>
+
+        <div className="perforation" aria-hidden="true" />
+
+        {preview.status === "cancelled" ? (
+          <div className="stack">
+            <div className="notice">
+              <HourglassIcon size={16} />
+              <span>This registration has already been cancelled. No further action is needed.</span>
+            </div>
+            {eventBackLink}
+          </div>
+        ) : (
+          <div className="stack">
+            <p className="muted small">
+              {preview.status === "confirmed"
+                ? "Confirming releases your seat immediately. If anyone is waiting, the first person in line is promoted automatically."
+                : "Confirming removes you from the waitlist queue. You can always sign up again later at the back of the line."}
+            </p>
+            <Alert error={error} />
+            <div className="btn-row">
+              <button type="button" className="btn btn-danger" onClick={confirm} disabled={submitting}>
+                {submitting ? "Cancelling…" : "Confirm cancellation"}
+              </button>
+              <Link to={`/events/${preview.event_id}`} className="btn btn-ghost">
+                Keep my spot
+              </Link>
+            </div>
+          </div>
+        )}
+      </section>
+    </div>
   );
 }
