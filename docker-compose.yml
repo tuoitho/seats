@@ -22,6 +22,7 @@ services:
       - "1025:1025" # SMTP server
 
   app:
+    image: tuoitho/seats:latest
     build: .
     environment:
       DATABASE_URL: postgres://seats:seats@db:5432/seats?sslmode=disable

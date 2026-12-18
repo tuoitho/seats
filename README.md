@@ -9,8 +9,10 @@ A small event signup app: organizers create events with limited capacity, attend
 ## 1. Run it
 
 ```bash
-docker compose up --build
+docker compose up
 ```
+
+This pulls the prebuilt multi-arch (`amd64`/`arm64`) image `tuoitho/seats:latest` from Docker Hub so there is no build step. To build locally from source instead, run `docker compose up --build`.
 
 - **App:** http://localhost:8080 (schema is applied and demo data is seeded automatically on first start)
 - **Mailpit inbox (emails):** http://localhost:8025 (captures signup confirmations, cancel links, cancellation receipts, and automatic waitlist promotion emails)
