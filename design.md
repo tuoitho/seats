@@ -37,6 +37,7 @@ Single clean Git repo packaged into **3 Docker containers**:
 │   │   ├── migrations/001_init.sql # Embedded idempotent SQL schema
 │   │   ├── queries/                # sqlc .sql query files
 │   │   ├── mailer/mailer.go        # Stdlib net/smtp multipart (text + HTML) emailer for Mailpit
+│   │   ├── outbox/worker.go        # Transactional outbox worker (SKIP LOCKED, lease, retry backoff)
 │   │   ├── seed/seed.go            # Idempotent demo seed data
 │   │   ├── service/                # Core booking/waitlist domain logic + Postgres integration tests
 │   │   ├── httpapi/                # net/http handlers, validation, security headers + HTTP tests
@@ -97,6 +98,24 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_registrations_active_email
 -- Fast lookup for confirmed count, attendee list, and deterministic FIFO waitlist ordering
 CREATE INDEX IF NOT EXISTS idx_registrations_event_status_id
     ON registrations (event_id, status, id);
+
+-- Transactional outbox for reliable at-least-once email delivery
+CREATE TABLE IF NOT EXISTS email_outbox (
+    id              BIGSERIAL PRIMARY KEY,
+    kind            TEXT NOT NULL CHECK (kind IN ('registration', 'promotion', 'cancellation')),
+    recipient_email TEXT NOT NULL,
+    payload         JSONB NOT NULL,
+    status          TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'sent', 'failed')),
+    attempts        INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_error      TEXT,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    sent_at         TIMESTAMPTZ
+);
+
+CREATE INDEX IF NOT EXISTS idx_email_outbox_due
+    ON email_outbox (next_attempt_at ASC, id ASC)
+    WHERE status = 'pending';
 ```
 
 ### Key Modeling Decisions
@@ -106,9 +125,9 @@ CREATE INDEX IF NOT EXISTS idx_registrations_event_status_id
 
 ---
 
-## 4. Concurrency, Invariants & Email Dispatch
+## 4. Concurrency, Invariants & Transactional Outbox
 
-All capacity checks, inserts, cancellations, and promotions execute inside a `pgx` transaction with **strict lock ordering (`events` row first → `registrations` row)**. Transactional emails are dispatched via SMTP **after** the transaction commits, with a bounded timeout (3s), so SMTP I/O never holds database locks and mail server errors never roll back a committed booking.
+All capacity checks, inserts, cancellations, promotions, and outbox inserts execute inside a single `pgx` transaction with **strict lock ordering (`events` row first → `registrations` row)**. A background **Transactional Outbox** worker (`internal/outbox`) delivers emails asynchronously via Mailpit/SMTP so SMTP I/O never holds DB locks and neither SMTP outages nor process crashes lose promotion or confirmation emails.
 
 ### `Register(eventID, name, email)`
 1. `BEGIN` tx.
@@ -117,8 +136,8 @@ All capacity checks, inserts, cancellations, and promotions execute inside a `pg
 4. `status = 'confirmed'` if `confirmed < capacity`, else `'waitlisted'`.
 5. Insert registration with `cancel_token_hash`. Postgres unique violation (`23505`) on `uq_registrations_active_email` → `409 Conflict`.
 6. If `waitlisted`, compute 1-based `waitlist_position` via `COUNT(*)` where `status = 'waitlisted' AND id <= $id`.
-7. `COMMIT`.
-8. Post-commit: send confirmation or waitlist email (with private cancel link) via Mailpit/SMTP. Return registration summary + one-time `cancel_token` / `cancel_path`.
+7. Insert `'registration'` message into `email_outbox` **inside the same transaction**.
+8. `COMMIT`, then wake the outbox worker (non-blocking signal). Return registration summary + one-time `cancel_token` / `cancel_path`.
 
 ### `Cancel(rawToken)`
 1. Compute `tokenHash = sha256(rawToken)`.
@@ -126,12 +145,17 @@ All capacity checks, inserts, cancellations, and promotions execute inside a `pg
 3. Read registration via `cancel_token_hash` (not found → `404`).
 4. Lock parent event row first: `SELECT * FROM events WHERE id = $1 FOR UPDATE` (matches `Register` lock order → **deadlock-free**).
 5. Re-read & lock the registration row (`FOR UPDATE`). If `status == 'cancelled'` → return `ErrAlreadyCancelled` (`409 Conflict`) — **prevents double-cancel from promoting a second waitlist attendee**.
-6. Update registration `status = 'cancelled', cancelled_at = now()`.
+6. Update registration `status = 'cancelled', cancelled_at = now()` and enqueue `'cancellation'` in `email_outbox`.
 7. **Only if previous status was `'confirmed'`**:
    - Atomically promote first waitlisted attendee: `UPDATE registrations SET status = 'confirmed', promoted_at = now() WHERE id = (SELECT id FROM registrations WHERE event_id = $1 AND status = 'waitlisted' ORDER BY id ASC LIMIT 1) RETURNING id, name, email`.
-8. `COMMIT`.
-9. Post-commit: send cancellation email to the canceller and, if someone was promoted, send a promotion email to the newly confirmed attendee.
-10. Return `{ event_id, previous_status, status: "cancelled", promoted: bool }` (does not leak the promoted attendee's PII to the canceller).
+   - If found, enqueue `'promotion'` in `email_outbox` **in the same transaction**.
+8. `COMMIT`, then wake the outbox worker.
+9. Return `{ event_id, previous_status, status: "cancelled", promoted: bool }` (does not leak the promoted attendee's PII to the canceller).
+
+### Outbox Worker Delivery (`internal/outbox`)
+- Claims due pending rows using `FOR UPDATE SKIP LOCKED` and pushes `next_attempt_at` forward by a 30s lease (evaluated with PostgreSQL's own `now()` to avoid app-vs-DB clock skew), committing the claim immediately so **no DB lock is held during SMTP I/O**.
+- Delivers via Mailpit/SMTP; on success marks `status = 'sent'` and **scrubs `payload = '{}'::jsonb`** so raw cancel links do not remain persisted in the database.
+- On SMTP failure, reschedules with exponential backoff (`2s, 4s, 8s, 16s`) up to 5 attempts before marking `status = 'failed'` (payload scrubbed, `last_error` preserved). If a worker crashes mid-send, the 30s lease expires and another worker retries automatically.
 
 ---
 
@@ -193,5 +217,5 @@ Run Go integration tests directly against Postgres (per-package isolated schemas
 6. **Concurrency Race Tests**:
    - 20 concurrent signups against `capacity = 5` → strictly 5 confirmed, 15 waitlisted, contiguous positions `1..15`.
    - Concurrent confirmed-cancel + new signup while waitlist has attendees → waitlist #1 is promoted (new signup cannot jump the queue), confirmed count remains equal to capacity.
-7. **Email Dispatch Resilience**: Signup, cancellation, and waitlist promotion dispatch the right emails post-commit; SMTP errors do not roll back committed registrations.
+7. **Transactional Outbox & Crash/SMTP Recovery**: Signup/cancel/promotion enqueue atomically (conflicts roll back outbox rows); SMTP outages trigger exponential backoff retries and deliver on recovery; expired leases recover after worker crash; concurrent workers (`SKIP LOCKED`) deliver each email strictly once; terminal `sent`/`failed` rows scrub `payload`.
 8. **HTTP & Privacy Boundary Tests**: Public event response contains no email/token fields; invalid payloads return `400`; `GET /api/cancellations/{token}` does not mutate state.

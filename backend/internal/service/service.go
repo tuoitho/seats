@@ -7,7 +7,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"strings"
 	"time"
 
@@ -18,6 +17,7 @@ import (
 
 	"seats/internal/db"
 	"seats/internal/mailer"
+	"seats/internal/outbox"
 )
 
 const (
@@ -26,32 +26,30 @@ const (
 	StatusCancelled  = "cancelled"
 )
 
-// Mailer dispatches post-commit attendee notifications.
-type Mailer interface {
-	SendRegistration(ctx context.Context, msg mailer.RegistrationEmail) error
-	SendPromotion(ctx context.Context, msg mailer.PromotionEmail) error
-	SendCancellation(ctx context.Context, msg mailer.CancellationEmail) error
-}
-
 // Option configures optional Service dependencies.
 type Option func(*Service)
 
-// WithMailer enables transactional email notifications after bookings commit.
-func WithMailer(m Mailer, publicURL string, logger *slog.Logger) Option {
+// WithPublicURL sets the base URL embedded in queued notification emails.
+func WithPublicURL(publicURL string) Option {
 	return func(s *Service) {
-		s.mailer = m
 		s.publicURL = strings.TrimRight(publicURL, "/")
-		s.logger = logger
+	}
+}
+
+// WithOutboxNotify registers a non-blocking callback invoked after a
+// transaction commits new outbox rows, waking the outbox worker immediately.
+func WithOutboxNotify(fn func()) Option {
+	return func(s *Service) {
+		s.notifyOutbox = fn
 	}
 }
 
 type Service struct {
-	pool      *pgxpool.Pool
-	q         *db.Queries
-	now       func() time.Time
-	mailer    Mailer
-	publicURL string
-	logger    *slog.Logger
+	pool         *pgxpool.Pool
+	q            *db.Queries
+	now          func() time.Time
+	publicURL    string
+	notifyOutbox func()
 }
 
 func New(pool *pgxpool.Pool, opts ...Option) *Service {
@@ -261,13 +259,7 @@ func (s *Service) Register(ctx context.Context, eventID uuid.UUID, name, email s
 			}
 			res.WaitlistPosition = intPtr(int(pos))
 		}
-		return nil
-	})
-	if err != nil {
-		return RegistrationResult{}, err
-	}
-	if s.mailer != nil {
-		if err := s.mailer.SendRegistration(ctx, mailer.RegistrationEmail{
+		return outbox.EnqueueRegistration(ctx, q, mailer.RegistrationEmail{
 			To:               res.Email,
 			Name:             res.Name,
 			EventTitle:       event.Title,
@@ -276,9 +268,13 @@ func (s *Service) Register(ctx context.Context, eventID uuid.UUID, name, email s
 			CancelURL:        fmt.Sprintf("%s/cancel/%s", s.publicURL, rawToken),
 			Status:           res.Status,
 			WaitlistPosition: res.WaitlistPosition,
-		}); err != nil && s.logger != nil {
-			s.logger.Warn("failed to send registration email", "event_id", event.ID, "err", err)
-		}
+		})
+	})
+	if err != nil {
+		return RegistrationResult{}, err
+	}
+	if s.notifyOutbox != nil {
+		s.notifyOutbox()
 	}
 	return res, nil
 }
@@ -313,12 +309,7 @@ func (s *Service) PreviewCancellation(ctx context.Context, rawToken string) (Can
 // transaction.
 func (s *Service) Cancel(ctx context.Context, rawToken string) (CancelResult, error) {
 	tokenHash := HashToken(rawToken)
-	var (
-		res       CancelResult
-		event     db.Event
-		cancelled db.Registration
-		promoted  *db.PromoteNextWaitlistedRow
-	)
+	var res CancelResult
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		q := s.q.WithTx(tx)
 
@@ -327,7 +318,7 @@ func (s *Service) Cancel(ctx context.Context, rawToken string) (CancelResult, er
 			return mapNoRows(err)
 		}
 		// Lock order: event row first, then the registration (same as Register).
-		event, err = q.LockEvent(ctx, found.EventID)
+		event, err := q.LockEvent(ctx, found.EventID)
 		if err != nil {
 			return mapNoRows(err)
 		}
@@ -342,49 +333,43 @@ func (s *Service) Cancel(ctx context.Context, rawToken string) (CancelResult, er
 		if err := q.MarkCancelled(ctx, reg.ID); err != nil {
 			return err
 		}
-		cancelled = reg
 
 		res = CancelResult{EventID: event.ID, PreviousStatus: reg.Status, Status: StatusCancelled}
+		eventURL := fmt.Sprintf("%s/events/%s", s.publicURL, event.ID)
+		if err := outbox.EnqueueCancellation(ctx, q, mailer.CancellationEmail{
+			To:             reg.Email,
+			Name:           reg.Name,
+			EventTitle:     event.Title,
+			StartsAt:       event.StartsAt,
+			EventURL:       eventURL,
+			PreviousStatus: res.PreviousStatus,
+		}); err != nil {
+			return err
+		}
 		if reg.Status != StatusConfirmed {
 			return nil
 		}
-		row, err := q.PromoteNextWaitlisted(ctx, event.ID)
+		promoted, err := q.PromoteNextWaitlisted(ctx, event.ID)
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return nil // waitlist empty; the seat simply becomes free
 			}
 			return err
 		}
-		promoted = &row
 		res.Promoted = true
-		return nil
+		return outbox.EnqueuePromotion(ctx, q, mailer.PromotionEmail{
+			To:         promoted.Email,
+			Name:       promoted.Name,
+			EventTitle: event.Title,
+			StartsAt:   event.StartsAt,
+			EventURL:   eventURL,
+		})
 	})
 	if err != nil {
 		return CancelResult{}, err
 	}
-	if s.mailer != nil {
-		eventURL := fmt.Sprintf("%s/events/%s", s.publicURL, event.ID)
-		if err := s.mailer.SendCancellation(ctx, mailer.CancellationEmail{
-			To:             cancelled.Email,
-			Name:           cancelled.Name,
-			EventTitle:     event.Title,
-			StartsAt:       event.StartsAt,
-			EventURL:       eventURL,
-			PreviousStatus: res.PreviousStatus,
-		}); err != nil && s.logger != nil {
-			s.logger.Warn("failed to send cancellation email", "event_id", event.ID, "err", err)
-		}
-		if promoted != nil {
-			if err := s.mailer.SendPromotion(ctx, mailer.PromotionEmail{
-				To:         promoted.Email,
-				Name:       promoted.Name,
-				EventTitle: event.Title,
-				StartsAt:   event.StartsAt,
-				EventURL:   eventURL,
-			}); err != nil && s.logger != nil {
-				s.logger.Warn("failed to send promotion email", "event_id", event.ID, "err", err)
-			}
-		}
+	if s.notifyOutbox != nil {
+		s.notifyOutbox()
 	}
 	return res, nil
 }

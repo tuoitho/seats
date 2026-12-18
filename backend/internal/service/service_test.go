@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 
 	"seats/internal/mailer"
+	"seats/internal/outbox"
 	"seats/internal/testdb"
 )
 
@@ -371,65 +372,80 @@ func TestUnknownEventAndToken_ReturnNotFound(t *testing.T) {
 	}
 }
 
-type fakeMailer struct {
+type fakeSender struct {
 	registrations []mailer.RegistrationEmail
 	promotions    []mailer.PromotionEmail
 	cancellations []mailer.CancellationEmail
-	failNext      error
 }
 
-func (f *fakeMailer) SendRegistration(_ context.Context, m mailer.RegistrationEmail) error {
-	if f.failNext != nil {
-		err := f.failNext
-		f.failNext = nil
-		return err
-	}
+func (f *fakeSender) SendRegistration(_ context.Context, m mailer.RegistrationEmail) error {
 	f.registrations = append(f.registrations, m)
 	return nil
 }
 
-func (f *fakeMailer) SendPromotion(_ context.Context, m mailer.PromotionEmail) error {
+func (f *fakeSender) SendPromotion(_ context.Context, m mailer.PromotionEmail) error {
 	f.promotions = append(f.promotions, m)
 	return nil
 }
 
-func (f *fakeMailer) SendCancellation(_ context.Context, m mailer.CancellationEmail) error {
+func (f *fakeSender) SendCancellation(_ context.Context, m mailer.CancellationEmail) error {
 	f.cancellations = append(f.cancellations, m)
 	return nil
 }
 
-func TestMailer_DispatchesSignupCancelAndPromotionEmails(t *testing.T) {
-	fm := &fakeMailer{}
-	s := New(testdb.New(t, "test_service"), WithMailer(fm, "http://localhost:8080", nil))
+func TestOutbox_EnqueuesAtomicallyAndDeliversSignupCancelPromotion(t *testing.T) {
+	pool := testdb.New(t, "test_service")
+	notified := 0
+	s := New(pool, WithPublicURL("http://localhost:8080"), WithOutboxNotify(func() { notified++ }))
 	ev := createEvent(t, s, 1)
 
 	a := register(t, s, ev, "ada")
-	b := register(t, s, ev, "alan")
+	register(t, s, ev, "alan")
 
-	if len(fm.registrations) != 2 {
-		t.Fatalf("sent %d registration emails, want 2", len(fm.registrations))
-	}
-	if fm.registrations[0].To != "ada@example.com" || fm.registrations[0].CancelURL != "http://localhost:8080/cancel/"+a.CancelToken {
-		t.Fatalf("unexpected first registration email: %+v", fm.registrations[0])
-	}
-	if fm.registrations[1].To != "alan@example.com" || fm.registrations[1].WaitlistPosition == nil || *fm.registrations[1].WaitlistPosition != 1 {
-		t.Fatalf("unexpected waitlist registration email: %+v", fm.registrations[1])
+	// Duplicate email rolls back its transaction and must not enqueue an outbox row.
+	if _, err := s.Register(context.Background(), ev, "ada dup", "ADA@example.com"); !errors.Is(err, ErrAlreadyRegistered) {
+		t.Fatalf("duplicate err = %v, want ErrAlreadyRegistered", err)
 	}
 
 	if _, err := s.Cancel(context.Background(), a.CancelToken); err != nil {
 		t.Fatalf("cancel: %v", err)
 	}
-	if len(fm.cancellations) != 1 || fm.cancellations[0].To != "ada@example.com" {
-		t.Fatalf("unexpected cancellation emails: %+v", fm.cancellations)
-	}
-	if len(fm.promotions) != 1 || fm.promotions[0].To != "alan@example.com" {
-		t.Fatalf("unexpected promotion emails: %+v", fm.promotions)
+	if notified != 3 {
+		t.Fatalf("outbox notifier called %d times, want 3 (2 signups + 1 cancel)", notified)
 	}
 
-	// SMTP errors must not roll back or fail a committed signup.
-	fm.failNext = errors.New("smtp down")
-	if _, err := s.Register(context.Background(), ev, "grace", "grace@example.com"); err != nil {
-		t.Fatalf("signup failed when mailer errored: %v", err)
+	sender := &fakeSender{}
+	worker := outbox.NewWorker(pool, sender, nil)
+	processed, err := worker.ProcessOnce(context.Background())
+	if err != nil {
+		t.Fatalf("process outbox: %v", err)
 	}
-	_ = b
+	if processed != 4 {
+		t.Fatalf("processed %d outbox rows, want 4 (2 registrations + 1 cancel + 1 promotion)", processed)
+	}
+
+	if len(sender.registrations) != 2 {
+		t.Fatalf("sent %d registration emails, want 2", len(sender.registrations))
+	}
+	if sender.registrations[0].To != "ada@example.com" || sender.registrations[0].CancelURL != "http://localhost:8080/cancel/"+a.CancelToken {
+		t.Fatalf("unexpected first registration email: %+v", sender.registrations[0])
+	}
+	if sender.registrations[1].To != "alan@example.com" || sender.registrations[1].WaitlistPosition == nil || *sender.registrations[1].WaitlistPosition != 1 {
+		t.Fatalf("unexpected waitlist registration email: %+v", sender.registrations[1])
+	}
+	if len(sender.cancellations) != 1 || sender.cancellations[0].To != "ada@example.com" {
+		t.Fatalf("unexpected cancellation emails: %+v", sender.cancellations)
+	}
+	if len(sender.promotions) != 1 || sender.promotions[0].To != "alan@example.com" {
+		t.Fatalf("unexpected promotion emails: %+v", sender.promotions)
+	}
+
+	// Delivered rows must have their payload scrubbed so raw cancel tokens do not linger in DB.
+	var unScrubbed int
+	if err := pool.QueryRow(context.Background(), `SELECT COUNT(*) FROM email_outbox WHERE status != 'sent' OR payload != '{}'::jsonb`).Scan(&unScrubbed); err != nil {
+		t.Fatalf("query outbox: %v", err)
+	}
+	if unScrubbed != 0 {
+		t.Fatalf("found %d outbox rows not marked sent or still retaining payload", unScrubbed)
+	}
 }

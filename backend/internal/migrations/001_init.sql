@@ -31,3 +31,23 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_registrations_active_email
 -- Confirmed counts, attendee list and FIFO waitlist ordering.
 CREATE INDEX IF NOT EXISTS idx_registrations_event_status_id
     ON registrations (event_id, status, id);
+
+-- Transactional outbox for reliable at-least-once email delivery.
+-- Rows are inserted inside the same transaction as the booking/cancellation
+-- and processed asynchronously by the outbox worker via FOR UPDATE SKIP LOCKED.
+CREATE TABLE IF NOT EXISTS email_outbox (
+    id              BIGSERIAL PRIMARY KEY,
+    kind            TEXT NOT NULL CHECK (kind IN ('registration', 'promotion', 'cancellation')),
+    recipient_email TEXT NOT NULL,
+    payload         JSONB NOT NULL,
+    status          TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'sent', 'failed')),
+    attempts        INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_error      TEXT,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    sent_at         TIMESTAMPTZ
+);
+
+CREATE INDEX IF NOT EXISTS idx_email_outbox_due
+    ON email_outbox (next_attempt_at ASC, id ASC)
+    WHERE status = 'pending';

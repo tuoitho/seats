@@ -8,7 +8,21 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgtype"
 )
+
+type EmailOutbox struct {
+	ID             int64
+	Kind           string
+	RecipientEmail string
+	Payload        []byte
+	Status         string
+	Attempts       int32
+	NextAttemptAt  time.Time
+	LastError      pgtype.Text
+	CreatedAt      time.Time
+	SentAt         *time.Time
+}
 
 type Event struct {
 	ID        uuid.UUID

@@ -20,33 +20,33 @@ const smtpTimeout = 3 * time.Second
 
 // RegistrationEmail describes a signup confirmation or waitlist notice.
 type RegistrationEmail struct {
-	To               string
-	Name             string
-	EventTitle       string
-	StartsAt         time.Time
-	EventURL         string
-	CancelURL        string
-	Status           string
-	WaitlistPosition *int
+	To               string    `json:"to"`
+	Name             string    `json:"name"`
+	EventTitle       string    `json:"event_title"`
+	StartsAt         time.Time `json:"starts_at"`
+	EventURL         string    `json:"event_url"`
+	CancelURL        string    `json:"cancel_url"`
+	Status           string    `json:"status"`
+	WaitlistPosition *int      `json:"waitlist_position,omitempty"`
 }
 
 // PromotionEmail notifies a waitlisted attendee that a seat opened for them.
 type PromotionEmail struct {
-	To         string
-	Name       string
-	EventTitle string
-	StartsAt   time.Time
-	EventURL   string
+	To         string    `json:"to"`
+	Name       string    `json:"name"`
+	EventTitle string    `json:"event_title"`
+	StartsAt   time.Time `json:"starts_at"`
+	EventURL   string    `json:"event_url"`
 }
 
 // CancellationEmail confirms that a registration has been cancelled.
 type CancellationEmail struct {
-	To             string
-	Name           string
-	EventTitle     string
-	StartsAt       time.Time
-	EventURL       string
-	PreviousStatus string
+	To             string    `json:"to"`
+	Name           string    `json:"name"`
+	EventTitle     string    `json:"event_title"`
+	StartsAt       time.Time `json:"starts_at"`
+	EventURL       string    `json:"event_url"`
+	PreviousStatus string    `json:"previous_status"`
 }
 
 // SMTP sends emails to a local or relay SMTP server without TLS/auth (such as Mailpit).

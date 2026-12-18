@@ -15,6 +15,7 @@ import (
 	"seats/internal/httpapi"
 	"seats/internal/mailer"
 	"seats/internal/migrations"
+	"seats/internal/outbox"
 	"seats/internal/seed"
 	"seats/internal/service"
 )
@@ -53,14 +54,22 @@ func run(logger *slog.Logger) error {
 		}
 	}
 
-	var svcOpts []service.Option
+	svcOpts := []service.Option{service.WithPublicURL(publicURL)}
+	workerDone := make(chan struct{})
 	if smtpAddr := os.Getenv("SMTP_ADDR"); smtpAddr != "" {
 		m, err := mailer.NewSMTP(smtpAddr, os.Getenv("SMTP_FROM"))
 		if err != nil {
 			return err
 		}
-		svcOpts = append(svcOpts, service.WithMailer(m, publicURL, logger))
-		logger.Info("smtp mailer enabled", "addr", smtpAddr)
+		worker := outbox.NewWorker(pool, m, logger)
+		svcOpts = append(svcOpts, service.WithOutboxNotify(worker.Notify))
+		go func() {
+			defer close(workerDone)
+			worker.Run(ctx)
+		}()
+		logger.Info("outbox email worker enabled", "smtp_addr", smtpAddr)
+	} else {
+		close(workerDone)
 	}
 
 	srv := &http.Server{
@@ -80,12 +89,16 @@ func run(logger *slog.Logger) error {
 
 	select {
 	case err := <-errCh:
+		stop()
+		<-workerDone
 		return err
 	case <-ctx.Done():
 	}
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	return srv.Shutdown(shutdownCtx)
+	shutdownErr := srv.Shutdown(shutdownCtx)
+	<-workerDone
+	return shutdownErr
 }
 
 // connect retries briefly so the app tolerates the database still booting.

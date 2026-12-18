@@ -93,7 +93,7 @@ After changing SQL in `backend/internal/queries`, regenerate with `sqlc generate
 - **The cancel response does not say *who* was promoted**, only that someone was, to avoid leaking another attendee's details.
 - **Validation lives in the service layer** (and in DB `CHECK` constraints as a backstop), so the rules hold whichever transport calls them. Unknown JSON fields are rejected, and bodies are capped at 64 KB.
 - **sqlc instead of an ORM:** the SQL that matters (`FOR UPDATE`, the promotion `UPDATE … WHERE id = (SELECT … LIMIT 1)`) stays visible and reviewable, with typed Go code generated from it.
-- **Post-commit email notifications via Mailpit (`net/smtp`).** Signup confirmation/waitlist emails, cancellation receipts, and automatic waitlist promotion notices are sent *after* the database transaction commits, with a 3-second timeout. SMTP I/O never holds a Postgres row lock, and a mail failure logs a warning instead of rolling back a committed seat.
+- **Transactional Outbox for reliable email delivery (Mailpit + `net/smtp`).** Signup confirmation/waitlist emails, cancellation receipts, and automatic waitlist promotion notices are enqueued into `email_outbox` **inside the same database transaction** as the booking or promotion. A background worker (`internal/outbox`) claims due rows via `FOR UPDATE SKIP LOCKED` with a 30s lease (using PostgreSQL's own `now()` to avoid app-vs-DB clock skew), sends over SMTP outside any DB lock, retries with exponential backoff (`2s, 4s, 8s, 16s`) up to 5 attempts if SMTP is down or the process crashes, and **scrubs `payload`** once delivered so raw cancel links do not remain stored in the database.
 - **Three containers (db + mailpit + app):** the Go binary serves both `/api` and the built React app (one origin, no CORS), while Mailpit provides a zero-config local SMTP inbox on `:8025`.
 - **Schema migration** is a single idempotent SQL file applied at startup. Fine for one version of the schema; a real project would use versioned migrations (goose / migrate).
 
@@ -109,7 +109,8 @@ All of them run against real PostgreSQL, because the bugs that matter here live 
 | `TestCancelConfirmed_PromotesFirstWaitlisted`, `TestCancelWaitlisted_DoesNotPromote`, `…WithEmptyWaitlistFreesSeat` | The core business rules from the brief, including the waitlist shifting up. |
 | `TestRegister_FillsCapacityThenWaitlistsInOrder` | Capacity boundary and position numbering. |
 | `TestRegister_DuplicateEmailRejectedThenAllowedAfterCancel` | Case-insensitive duplicates rejected; re-signup after cancelling goes to the back. |
-| `TestMailer_DispatchesSignupCancelAndPromotionEmails` | Confirms signup, cancel, and waitlist promotion emails are sent with the right recipients/links, and that an SMTP failure never rolls back a committed signup. |
+| `TestOutbox_EnqueuesAtomicallyAndDeliversSignupCancelPromotion` | Verifies signup, cancel, and promotion rows enqueue inside the booking transaction (duplicate conflicts roll back cleanly), deliver to the right recipients, and scrub raw cancel links once sent. |
+| `TestWorker_RetriesAfterSMTPOutageAndScrubsPayload`, `…DeadLetters…`, `…RecoversExpiredLeaseAfterCrash`, `…ConcurrentWorkersSkipLockedDeliverOnce` | Verifies at-least-once outbox behavior: exponential backoff retry on SMTP failure, dead-lettering after max attempts, crash lease recovery, and zero duplicate sends across 8 concurrent workers. |
 | `TestEventPage_DoesNotExposeEmailsOrTokens` (HTTP) | Privacy boundary: public responses contain names only. |
 | `TestCancelFlow_PreviewIsReadOnly…` (HTTP) | `GET` never mutates; second `POST` returns 409. |
 | `TestInvalidPayloads_Return400`, `TestErrors_NotFoundAndConflict` (HTTP) | Bad input is rejected with field errors and causes no writes. |
@@ -120,7 +121,7 @@ The frontend has no automated tests; it is a thin client over the API, and the i
 
 ## 4. Not done / next steps
 
-- **Production email delivery** (SMTP TLS/auth, DKIM/SPF, background retry queue / transactional outbox) to replace local Mailpit capture.
+- **Production email provider** (SMTP TLS/auth, DKIM/SPF, provider bounce webhooks, and admin replay for dead-lettered `failed` outbox rows) to replace local Mailpit capture.
 - **Abuse protection:** rate limiting and email verification on signup. Right now anyone can sign up any email address, or fill a waitlist with fake entries.
 - **Organizer accounts**, an organizer view with attendee emails, editing/deleting events, and changing capacity (raising it should promote from the waitlist in the same transaction).
 - **Versioned migrations** and a proper config layer.
@@ -162,6 +163,7 @@ _TODO: add your answers to Part 1._
 backend/
   cmd/server/          HTTP server: migrations, demo seed, API + static SPA
   internal/mailer/     Multipart (text + HTML) SMTP mailer for Mailpit
+  internal/outbox/     Transactional outbox worker (SKIP LOCKED, lease, backoff) + tests
   internal/migrations/ Embedded idempotent schema
   internal/queries/    SQL for sqlc  →  internal/db/ (generated)
   internal/service/    Signup / waitlist / cancel rules + integration tests
