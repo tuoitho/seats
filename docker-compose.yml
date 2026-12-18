@@ -1,0 +1,50 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: seats
+      POSTGRES_PASSWORD: seats
+      POSTGRES_DB: seats
+    ports:
+      - "5433:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U seats -d seats"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  app:
+    build: .
+    environment:
+      DATABASE_URL: postgres://seats:seats@db:5432/seats?sslmode=disable
+      PORT: "8080"
+      PUBLIC_URL: http://localhost:8080
+      STATIC_DIR: /app/static
+      SEED_DEMO_DATA: "true"
+    ports:
+      - "8080:8080"
+    depends_on:
+      db:
+        condition: service_healthy
+
+  # Backend integration tests against the same Postgres (isolated schemas):
+  #   docker compose --profile test run --rm test
+  test:
+    profiles: ["test"]
+    image: golang:1.25-alpine
+    working_dir: /src
+    volumes:
+      - ./backend:/src
+      - gomodcache:/go/pkg/mod
+    environment:
+      TEST_DATABASE_URL: postgres://seats:seats@db:5432/seats?sslmode=disable
+    command: ["go", "test", "-count=1", "./..."]
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  pgdata:
+  gomodcache:
