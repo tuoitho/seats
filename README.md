@@ -2,7 +2,7 @@
 
 A small event signup app: organizers create events with limited capacity, attendees sign up, a full event puts new attendees on a waitlist, and a cancellation automatically promotes the first person on the waitlist.
 
-**Stack:** Go 1.25 (`net/http`, `pgx/v5`, `sqlc`) · PostgreSQL 16 · React 19 + TypeScript (Vite) · Docker Compose.
+**Stack:** Go 1.25 (`net/http`, `net/smtp`, `pgx/v5`, `sqlc`) · PostgreSQL 16 · Mailpit (local SMTP inbox) · React 19 + TypeScript (Vite) · Docker Compose.
 
 ---
 
@@ -12,7 +12,8 @@ A small event signup app: organizers create events with limited capacity, attend
 docker compose up --build
 ```
 
-Open **http://localhost:8080**. The schema is applied and demo data is seeded automatically on first start.
+- **App:** http://localhost:8080 (schema is applied and demo data is seeded automatically on first start)
+- **Mailpit inbox (emails):** http://localhost:8025 (captures signup confirmations, cancel links, cancellation receipts, and automatic waitlist promotion emails)
 
 To reset all data: `docker compose down -v`.
 
@@ -55,8 +56,8 @@ Without `TEST_DATABASE_URL` the database tests are skipped, not failed.
 ### Local development (hot reload)
 
 ```bash
-docker compose up -d db
-cd backend && DATABASE_URL="postgres://seats:seats@localhost:5433/seats?sslmode=disable" SEED_DEMO_DATA=true go run ./cmd/server
+docker compose up -d db mailpit
+cd backend && DATABASE_URL="postgres://seats:seats@localhost:5433/seats?sslmode=disable" SMTP_ADDR="localhost:1025" SEED_DEMO_DATA=true go run ./cmd/server
 cd frontend && npm install && npm run dev     # http://localhost:5173, proxies /api to :8080
 ```
 
@@ -67,7 +68,7 @@ After changing SQL in `backend/internal/queries`, regenerate with `sqlc generate
 ## 2. Assumptions
 
 - **No accounts.** Anyone can create an event, and anyone can sign up. Organizer authentication was out of scope for 3 hours.
-- **Cancelling = holding the cancel link.** Each signup gets a secret, unguessable cancel link. In a real product it would be emailed; here it is shown once on the confirmation screen ("simulated email").
+- **Cancelling = holding the cancel link.** Each signup gets a secret, unguessable cancel link delivered by email (captured locally in Mailpit at http://localhost:8025) and also displayed once on the confirmation screen for quick testing.
 - **One active signup per email per event**, compared case-insensitively after trimming. After cancelling, the same email can sign up again and goes to the back of the queue.
 - **Attendee names are public** on the event page (the brief asks for the attendee list and waitlist). Emails are never returned by any public endpoint.
 - **Capacity is fixed** after creation. No editing or deleting events.
@@ -92,7 +93,8 @@ After changing SQL in `backend/internal/queries`, regenerate with `sqlc generate
 - **The cancel response does not say *who* was promoted**, only that someone was, to avoid leaking another attendee's details.
 - **Validation lives in the service layer** (and in DB `CHECK` constraints as a backstop), so the rules hold whichever transport calls them. Unknown JSON fields are rejected, and bodies are capped at 64 KB.
 - **sqlc instead of an ORM:** the SQL that matters (`FOR UPDATE`, the promotion `UPDATE … WHERE id = (SELECT … LIMIT 1)`) stays visible and reviewable, with typed Go code generated from it.
-- **Two containers (db + app):** the Go binary serves both `/api` and the built React app. One origin, so no CORS, and one URL to open.
+- **Post-commit email notifications via Mailpit (`net/smtp`).** Signup confirmation/waitlist emails, cancellation receipts, and automatic waitlist promotion notices are sent *after* the database transaction commits, with a 3-second timeout. SMTP I/O never holds a Postgres row lock, and a mail failure logs a warning instead of rolling back a committed seat.
+- **Three containers (db + mailpit + app):** the Go binary serves both `/api` and the built React app (one origin, no CORS), while Mailpit provides a zero-config local SMTP inbox on `:8025`.
 - **Schema migration** is a single idempotent SQL file applied at startup. Fine for one version of the schema; a real project would use versioned migrations (goose / migrate).
 
 ### Tests, and why these
@@ -107,6 +109,7 @@ All of them run against real PostgreSQL, because the bugs that matter here live 
 | `TestCancelConfirmed_PromotesFirstWaitlisted`, `TestCancelWaitlisted_DoesNotPromote`, `…WithEmptyWaitlistFreesSeat` | The core business rules from the brief, including the waitlist shifting up. |
 | `TestRegister_FillsCapacityThenWaitlistsInOrder` | Capacity boundary and position numbering. |
 | `TestRegister_DuplicateEmailRejectedThenAllowedAfterCancel` | Case-insensitive duplicates rejected; re-signup after cancelling goes to the back. |
+| `TestMailer_DispatchesSignupCancelAndPromotionEmails` | Confirms signup, cancel, and waitlist promotion emails are sent with the right recipients/links, and that an SMTP failure never rolls back a committed signup. |
 | `TestEventPage_DoesNotExposeEmailsOrTokens` (HTTP) | Privacy boundary: public responses contain names only. |
 | `TestCancelFlow_PreviewIsReadOnly…` (HTTP) | `GET` never mutates; second `POST` returns 409. |
 | `TestInvalidPayloads_Return400`, `TestErrors_NotFoundAndConflict` (HTTP) | Bad input is rejected with field errors and causes no writes. |
@@ -117,7 +120,7 @@ The frontend has no automated tests; it is a thin client over the API, and the i
 
 ## 4. Not done / next steps
 
-- **Email delivery** of the cancel link, plus a notification when someone is promoted from the waitlist. Today a promoted person only finds out by checking the event page or their cancel link.
+- **Production email delivery** (SMTP TLS/auth, DKIM/SPF, background retry queue / transactional outbox) to replace local Mailpit capture.
 - **Abuse protection:** rate limiting and email verification on signup. Right now anyone can sign up any email address, or fill a waitlist with fake entries.
 - **Organizer accounts**, an organizer view with attendee emails, editing/deleting events, and changing capacity (raising it should promote from the waitlist in the same transaction).
 - **Versioned migrations** and a proper config layer.
@@ -158,6 +161,7 @@ _TODO: add your answers to Part 1._
 ```text
 backend/
   cmd/server/          HTTP server: migrations, demo seed, API + static SPA
+  internal/mailer/     Multipart (text + HTML) SMTP mailer for Mailpit
   internal/migrations/ Embedded idempotent schema
   internal/queries/    SQL for sqlc  →  internal/db/ (generated)
   internal/service/    Signup / waitlist / cancel rules + integration tests
