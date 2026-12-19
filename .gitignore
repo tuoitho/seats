@@ -3,3 +3,5 @@ dist/
 *.exe
 *.tsbuildinfo
 .env
+.agent
+PART1.md
